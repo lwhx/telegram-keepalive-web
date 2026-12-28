@@ -321,6 +321,8 @@ async def verify_account(name: str, request: Request, payload: dict):
     await connect_account(a)
     code = str(payload.get("code", "")).strip()
     password = str(payload.get("password", ""))
+    if a.pending_password and not password:
+        return {"ok": False, "need_password": True, "message": "需要输入两步验证密码"}
     try:
         if await a.client.is_user_authorized():
             return await _finish_login(a)
@@ -458,6 +460,9 @@ async def qr_wait(request: Request, payload: dict):
             return {"ok": False, "status": "wrong_password", "message": "两步验证密码错误，请重新输入"}
         return await _finish_login(a)
     if a.qr_login is None:
+        return {"ok": False, "status": "expired", "message": "二维码已过期，请重新生成"}
+    if a.qr_expires and time.time() > a.qr_expires + 5 and (a.qr_task is None or a.qr_task.done()):
+        a.qr_login = None
         return {"ok": False, "status": "expired", "message": "二维码已过期，请重新生成"}
     return {"ok": True, "status": "waiting", "qr_image": _qr_image_data_url(a.qr_login.url), "expires_at": a.qr_expires}
 
@@ -741,17 +746,17 @@ for(const c of codes){if(d.startsWith(c)&&d.length>c.length)return '+'+c+' '+d.s
 let lastAccountsJson='';async function loadAccounts(){try{const list=await api('/api/accounts');const sig=JSON.stringify(list);if(sig===lastAccountsJson)return;lastAccountsJson=sig;$('emailCodeBox').style.display=list.some(a=>a.name===selectedAccount&&a.need_email_code)?'block':'none';$('accounts').innerHTML=list.map(a=>`<div class="card account-card" onclick="openManage('${esc(a.name)}')"><div class="card-hint">点击卡片管理账号</div><img class="avatar" src="/api/accounts/${encodeURIComponent(a.name)}/avatar" alt="" data-retry="0" onerror="retryAvatar(this,'${esc(a.name)}')"><h3>${esc(a.name)}</h3><div class="muted">${esc(fmtPhone(a.phone))}</div><span class="badge ${a.online?'':'off'}">${a.online?'在线':'未登录'}</span><div class="code"><span style="font-size:20px;letter-spacing:0;vertical-align:middle">验证码</span> ${esc(a.latest_code||'-----')}</div>${a.latest_code&&a.latest_code_at?`<div class="muted">收到时间 ${new Date(a.latest_code_at*1000).toLocaleString()}</div>`:''}${a.last_event&&!['在线','登录成功，在线守护中'].includes(a.last_event)?`<div class="muted">${esc(a.last_event)}</div>`:''}<button class="light" onclick="event.stopPropagation();copyCode('${esc(a.latest_code)}')">复制验证码</button><button class="light" onclick="event.stopPropagation();delAccount('${esc(a.name)}')">退出并删除</button></div>`).join('')}catch(e){}}
 async function addAccount(){currentName=$('acctName').value.trim();try{const d=await api('/api/accounts',{method:'POST',body:JSON.stringify({name:currentName,phone:$('acctPhone').value.trim()})});$('msg').textContent=d.already_online?'账号已在线':'验证码已发送到 Telegram，请填写后确认登录';loadAccounts()}catch(e){alert(e.message)}}
 async function verifyAccount(){currentName=currentName||$('acctName').value.trim();try{const d=await api(`/api/accounts/${currentName}/verify`,{method:'POST',body:JSON.stringify({code:$('acctCode').value.trim(),password:$('acctPassword').value})});$('msg').textContent=d.need_password?'请输入两步验证密码后再次确认':'登录成功';if(!d.need_password)location.reload();else loadAccounts()}catch(e){alert(e.message)}}
-let qrPolling=false,qrPwValue='',qrPwAt=0;
-async function qrAdd(){currentName=$('acctName').value.trim();if(!currentName){alert('请先填写名称');return}
+let qrPolling=false,qrPwValue='',qrPwAt=0,qrExpiredRetries=0;
+async function qrAdd(auto){if(!auto)qrExpiredRetries=0;currentName=$('acctName').value.trim();if(!currentName){alert('请先填写名称');return}
  try{const d=await api('/api/accounts/qr/start',{method:'POST',body:JSON.stringify({name:currentName})});
  if(d.status==='online'){$('msg').textContent='账号已在线';loadAccounts();return}
- $('qrImg').src=d.qr_image;$('qrHint').textContent='用手机 Telegram「设置 → 设备 → 扫码登录」扫描';$('msg').textContent='等待扫码…';qrPoll()}catch(e){alert(e.message)}}
+ $('qrImg').src=d.qr_image;$('qrHint').textContent='用手机 Telegram「设置 → 设备 → 扫码登录」扫描';$('msg').textContent='等待扫码…';qrPoll()}catch(e){if(auto)$('msg').textContent='二维码自动重新生成失败，改一下名称或刷新页面可重试';else alert(e.message)}}
 async function qrPoll(){if(qrPolling)return;qrPolling=true;
  while(qrPolling){try{const d=await api('/api/accounts/qr/wait',{method:'POST',body:JSON.stringify({name:currentName,password:''})});
  if(d.qr_image)$('qrImg').src=d.qr_image;
  if(d.status==='online'){$('msg').textContent='扫码登录成功';qrPolling=false;location.reload();break}
- if(d.status==='need_password'){$('msg').innerHTML='<b style="color:#dc2626;font-size:18px">扫码成功！请在上方「两步验证密码」框输入密码，然后点「确认登录」</b>';$('acctPassword').focus();$('acctPassword').style.border='2px solid #dc2626';await new Promise(r=>setTimeout(r,2000));continue}
- if(d.status==='expired'){$('msg').textContent='二维码已过期，请重新点扫码添加';qrPolling=false;break}
+ if(d.status==='need_password'){if(!$('msg').textContent.includes('扫码成功')){$('msg').innerHTML='<b style="color:#dc2626;font-size:18px">扫码成功！请在上方「两步验证密码」框输入密码，然后点「确认登录」</b>';$('acctPassword').focus();$('acctPassword').style.border='2px solid #dc2626'}await new Promise(r=>setTimeout(r,2000));continue}
+ if(d.status==='expired'){qrPolling=false;const n=$('acctName').value.trim();if(n&&n===currentName&&qrExpiredRetries<3){qrExpiredRetries++;$('msg').textContent='二维码已过期，正在自动重新生成…';qrAutoName=n;setTimeout(()=>qrAdd(true),1000)}else{$('msg').textContent='二维码已过期，改一下名称或刷新页面可重新生成'}break}
  await new Promise(r=>setTimeout(r,2000));
  }catch(e){await new Promise(r=>setTimeout(r,2000));continue}}}
 async function delAccount(n){if(confirm('退出并删除 '+n+'？')){await api(`/api/accounts/${n}`,{method:'DELETE'});location.reload()}}
